@@ -9,6 +9,8 @@
         branch: "{{ submodule_visualization_branch }}"
       - name: Infrastructure
         branch: "{{ submodule_infrastructure_branch }}"
+      - name: Fog-Survey
+        branch: "{{ submodule_survey_branch }}"
   tasks:
     - name: Clone service repositories
       ansible.builtin.git:

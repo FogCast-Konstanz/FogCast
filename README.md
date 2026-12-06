@@ -48,6 +48,7 @@ flowchart LR
         CRON[Cronjob-Service<br/>hourly jobs]
         DB[(InfluxDB 2)]
         WEB[Visualization<br/>React website]
+        SUR[Fog-Survey<br/>fog survey + webcam analysis]
     end
 
     FC[models-and-forecasting<br/>AI forecasts, dev server]
@@ -67,6 +68,7 @@ flowchart LR
     API --> APP
     NGINX --- WEB
     NGINX --- API
+    NGINX --- SUR
     PI --- BOT
 ```
 
@@ -75,7 +77,8 @@ flowchart LR
 2. The **weather station** (Raspberry Pi with an air and a water sensor) sends measured values every ~23 s to the **Data-Interface** API, which stores them in InfluxDB.
 3. **models-and-forecasting** trains AI correction models and writes its own forecasts (`ki_*`) into InfluxDB.
 4. The **Data-Interface** API serves all data. Live and historical observations (DWD, PegelOnline, Open-Meteo archive) are fetched by the API itself on request. The **website** (Visualization) and the **app** (FogCast-App) read through this API; the website additionally shows the cron status from `/cronjob/status`.
-5. **nginx** (Infrastructure) terminates TLS and routes `/` to the website, `/api/` to the API and `/cronjob/` to the cron status page.
+5. **nginx** (Infrastructure) terminates TLS and routes `/` to the website, `/api/` to the API, `/cronjob/` to the cron status page and `/umfrage/` to the fog survey.
+6. The **Fog-Survey** asks people how foggy it is (no fog / 1–5 stars, location, name) and stores, next to every vote, image metrics of current webcam images (contrast, edges, haze). Goal: a shared definition and scale of fog. It keeps its own SQLite database in a Docker volume.
 
 ## 2. Repository map
 
@@ -86,6 +89,7 @@ flowchart LR
 | [**Data-Interface**](https://github.com/FogCast-Konstanz/Data-Interface) | REST API: forecasts, models, benchmarks, station data, live data | Python, Flask, Gunicorn | FogCast server (`fogcast-api`) | Ansible |
 | [**Cronjob-Service**](https://github.com/FogCast-Konstanz/Cronjob-Service) | hourly data collection (Open-Meteo, PegelOnline), model benchmarking, status page | Python, cron | FogCast server (`fogcast-cron-runner`, `fogcast-status-reporter`) | Ansible |
 | [**Visualization**](https://github.com/FogCast-Konstanz/Visualization) | the website | React, TypeScript, Vite, Chakra UI, Plotly | FogCast server (`fogcast-frontend`) | Ansible |
+| [**Fog-Survey**](https://github.com/FogCast-Konstanz/Fog-Survey) | fog survey with webcam image analysis, QR codes for posters, admin page | Python, Flask, SQLite | FogCast server (`fogcast-survey`) | Ansible |
 | [**FogCast-App**](https://github.com/FogCast-Konstanz/FogCast-App) | mobile app | Flutter, Riverpod | phones | manual |
 | [**weatherstation-sevices**](https://github.com/FogCast-Konstanz/weatherstation-sevices) | software of the weather station: measuring, local buffer, upload, Discord bot | Python, systemd | Raspberry Pi at the landing stage | manual (see its README) |
 | [**weather-station-pico**](https://github.com/FogCast-Konstanz/weather-station-pico) | second station with more sensors (UV, pressure, IMU), **not connected yet** | MicroPython, Raspberry Pi Pico 2 | – | – |
@@ -122,7 +126,7 @@ Clone all repositories next to each other:
 
 ```bash
 mkdir fogcast && cd fogcast
-for r in FogCast Infrastructure Data-Interface Cronjob-Service Visualization FogCast-App \
+for r in FogCast Infrastructure Data-Interface Cronjob-Service Visualization Fog-Survey FogCast-App \
          weatherstation-sevices weather-station-pico models-and-forecasting presentations; do
   git clone https://github.com/FogCast-Konstanz/$r.git
 done
@@ -138,7 +142,7 @@ Then follow the README of the repository you work on. Each service runs with `do
 
 ## 5. Deployment
 
-The **server part** (Infrastructure, Data-Interface, Cronjob-Service, Visualization) is deployed with Ansible from this repository. The playbook clones/updates the four repositories into `~/FogCast/` on the server, builds and starts their containers, restarts the reverse proxy and removes unused images.
+The **server part** (Infrastructure, Data-Interface, Cronjob-Service, Visualization, Fog-Survey) is deployed with Ansible from this repository. The playbook clones/updates the five repositories into `~/FogCast/` on the server, builds and starts their containers, restarts the reverse proxy and removes unused images.
 
 1. Copy the inventory example and fill in the server:
    ```bash
@@ -169,13 +173,14 @@ The **server part** (Infrastructure, Data-Interface, Cronjob-Service, Visualizat
 | Website / proxy | `https://fogcast.in.htwg-konstanz.de/health-check` | `success` |
 | API | `https://fogcast.in.htwg-konstanz.de/api/health-check` | `success` |
 | Cron jobs | `https://fogcast.in.htwg-konstanz.de/cronjob/status` | `{"status": "success"}` |
+| Fog survey | `https://fogcast.in.htwg-konstanz.de/umfrage/health-check` | `success` |
 | Newest station data | `GET /api/weatherstation?start=…&stop=…` (UTC, `YYYY-MM-DDTHH:MM:SSZ`) | values from the last minutes |
 | Weather station (Pi) | `systemctl status weatherservice` · `journalctl -u weatherservice -f` | `active`, a `Mean data …` line every ~23 s |
 | Weather station (Discord) | `!weatherstatus`, `!getdata` in the station channel | `running`, current values |
 
 > Known limitations: `/cronjob/status` only scans the cron log for errors and may report `success` although a job did not write data. `GET /api/weatherstation` currently answers HTTP 500 instead of an empty list if the time range contains no data.
 
-**Logs on the server:** `docker logs <container>` (`fogcast-reverse-proxy`, `fogcast-api`, `fogcast-cron-runner`, `fogcast-status-reporter`, `fogcast-frontend`, `fogcast-influxdb`).
+**Logs on the server:** `docker logs <container>` (`fogcast-reverse-proxy`, `fogcast-api`, `fogcast-cron-runner`, `fogcast-status-reporter`, `fogcast-frontend`, `fogcast-influxdb`, `fogcast-survey`).
 
 **Typical problems:**
 - *Website shows old station values* → check the station (table above). If the server was unreachable, the station buffers its measurements locally and sends them later, the newest first.
@@ -203,6 +208,7 @@ Secrets are **never** committed. Each part reads them from its own place:
 | Infrastructure | InfluxDB admin user/password, TLS certificate | `.env.influxdb2-admin-*` files, `/etc/ssl/` on the server |
 | Data-Interface | `INFLUXDB_URL`, `INFLUXDB_TOKEN`, `API_KEY` (token of the station) | `.env` in the repository directory on the server |
 | Cronjob-Service | InfluxDB token, Discord webhook | `cron-runner/settings.user.json` |
+| Fog-Survey | `WINDY_API_KEY`, `ADMIN_TOKEN` | `.env` in the repository directory on the server (optional; without it no webcam analysis and no admin access) |
 | Weather station | upload token | `.weather_token` on the Pi |
 | models-and-forecasting | InfluxDB access | `settings*.user.json` / environment variables on the dev server |
 
